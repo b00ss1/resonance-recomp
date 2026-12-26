@@ -18,7 +18,7 @@ clone() {  # <folder> <repo> <tag>: shallow clone of a fixed version
 EDEN_COMMIT=060026dc2d1daa749cf0b39378f132f506cbfd93
 if [ ! -d "$TP/eden" ]; then
   git init -q "$TP/eden"
-  git -C "$TP/eden" remote add origin https://git.eden-emu.dev/eden-emu/eden.git
+  git -C "$TP/eden" remote add origin https://github.com/eden-emulator/mirror.git
   git -C "$TP/eden" sparse-checkout set src/shader_recompiler src/common
   git -C "$TP/eden" fetch -q --depth 1 --filter=blob:none origin "$EDEN_COMMIT"
   git -C "$TP/eden" checkout -q FETCH_HEAD
