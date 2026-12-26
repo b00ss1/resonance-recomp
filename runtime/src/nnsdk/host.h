@@ -30,6 +30,9 @@ struct NnsdkInput {
     // llega la tecla BACK): abre o cierra el panel del HUD. En los 32 bits altos, el touch_serial del toque que lo hizo; en
     // los bajos, una cuenta que sube con cada gesto.
     std::atomic<uint64_t> hud_gesture{0};
+    // On-screen gamepad: the loader hides it while a physical pad is in use; the HUD reports its open panel.
+    std::atomic<uint32_t> touch_overlay{1}, hud_panel_open{0};
+    std::atomic<uint32_t> touch_clicks{0};  // L3/R3 buttons on screen (HUD setting)
 };
 
 // La ventana de Android: se destruye al irse la app a segundo plano (o al apagar la pantalla) y llega otra al volver.

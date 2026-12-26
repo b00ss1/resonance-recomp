@@ -32,6 +32,7 @@
 #include "loader/run.h"
 #include "nnsdk/host.h"
 #include "nnsdk/rutas.h"
+#include "nnsdk/touch_layout.h"
 
 namespace {
 
@@ -126,6 +127,7 @@ bool start_log_pipe() {
 }
 NnsdkInput g_input;
 uint64_t g_key_buttons = 0, g_axis_buttons = 0;
+uint64_t g_touch_buttons = 0;
 
 // Bits de nn::hid::NpadButton.
 enum : uint64_t {
@@ -301,7 +303,7 @@ void record_input() {
 }
 
 void publish() {
-    g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons;
+    g_input.buttons = g_key_buttons | g_axis_buttons | g_auto_buttons | g_touch_buttons;
     record_input();
 }
 
@@ -569,6 +571,117 @@ int64_t g_edge_touch_ns = 0;
 constexpr int32_t kEdgePixels = 160;                // lo que Android cuenta como borde, con margen (hasta 48 dp)
 constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarlo con el gesto hecho
 
+// --- On-screen gamepad ---
+constexpr int kNoFinger = -1, kHudFinger = -2;
+int g_fingers[32];  // per pointer id: index into touchpad::kControls, kHudFinger or kNoFinger
+int32_t g_pad_sticks[4] = {}, g_touch_sticks[4] = {};
+
+// A touch stick that is held wins over the physical one (which keeps sending resting values).
+void apply_sticks() {
+    for (int s = 0; s < 4; s += 2) {
+        const bool touch = g_touch_sticks[s] || g_touch_sticks[s + 1];
+        for (int k = s; k < s + 2; k++) g_input.sticks[k] = touch ? g_touch_sticks[k] : g_pad_sticks[k];
+    }
+}
+
+void release_touch_pad() {
+    for (int& f : g_fingers) f = kNoFinger;
+    for (int32_t& s : g_touch_sticks) s = 0;
+    g_touch_buttons = 0;
+    apply_sticks();
+    publish();
+}
+
+void physical_pad_used() {
+    if (g_input.touch_overlay.exchange(0)) release_touch_pad();
+}
+
+int32_t on_touch(android_app* app, AInputEvent* event) {
+    using namespace touchpad;
+    const int32_t raw = AMotionEvent_getAction(event);
+    const int32_t action = raw & AMOTION_EVENT_ACTION_MASK;
+    const size_t changed = (raw & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
+    const int width = app->window ? ANativeWindow_getWidth(app->window) : 1920;
+    const int height = app->window ? ANativeWindow_getHeight(app->window) : 1080;
+    const bool down = action == AMOTION_EVENT_ACTION_DOWN || action == AMOTION_EVENT_ACTION_POINTER_DOWN;
+    const bool up = action == AMOTION_EVENT_ACTION_UP || action == AMOTION_EVENT_ACTION_POINTER_UP;
+    const bool cancel = action == AMOTION_EVENT_ACTION_CANCEL;
+    if (action == AMOTION_EVENT_ACTION_DOWN) release_touch_pad();  // first finger: nothing can be left over
+
+    for (size_t i = 0; i < AMotionEvent_getPointerCount(event); i++) {
+        int& finger = g_fingers[AMotionEvent_getPointerId(event, i) & 31];
+        const float x = AMotionEvent_getX(event, i), y = AMotionEvent_getY(event, i);
+        const uint64_t point = static_cast<uint64_t>(static_cast<uint32_t>(std::lround(y))) << 32 |
+                               static_cast<uint32_t>(std::lround(x));
+        if (down && i == changed) {
+            const bool shown = g_input.touch_overlay && !g_input.hud_panel_open;
+            const int control = shown ? hit(x, y, width, height, g_input.touch_clicks) : -1;
+            if (control >= 0) {
+                finger = control;
+            } else {
+                if (!g_input.hud_panel_open) g_input.touch_overlay = 1;  // touching the screen brings it back
+                bool hud_busy = false;
+                for (int f : g_fingers) hud_busy |= f == kHudFinger;
+                if (!hud_busy) {  // a finger outside the controls drives the settings panel, as before
+                    finger = kHudFinger;
+                    g_input.touch_start = point;
+                    g_input.touch_last = point;
+                    g_input.touch_state = 1;
+                    g_input.touch_serial++;
+                    g_edge_touch_ns = x >= width - kEdgePixels ? AMotionEvent_getEventTime(event) : 0;
+                }
+            }
+        }
+        const bool lifted = cancel || (up && i == changed);
+        if (finger == kHudFinger) {
+            g_input.touch_last = point;
+            if (lifted) {
+                g_input.touch_state = cancel ? 2 : 0;
+                if (!cancel) g_edge_touch_ns = 0;
+            }
+        } else if (finger >= 0 && kControls[finger].kind == kButton) {
+            // Sliding from one button to another (A to B, d-pad) works without lifting.
+            const int now = hit(x, y, width, height, g_input.touch_clicks);
+            if (now >= 0 && kControls[now].kind == kButton) finger = now;
+        }
+        if (lifted) finger = kNoFinger;
+    }
+
+    uint64_t buttons = 0;
+    for (int32_t& s : g_touch_sticks) s = 0;
+    for (size_t i = 0; i < AMotionEvent_getPointerCount(event); i++) {
+        const int finger = g_fingers[AMotionEvent_getPointerId(event, i) & 31];
+        if (finger < 0) continue;
+        const Control& c = kControls[finger];
+        if (c.kind == kButton) {
+            buttons |= c.bit;
+            continue;
+        }
+        const Circle at = place(c, width, height);
+        float dx = (AMotionEvent_getX(event, i) - at.x) / at.r, dy = (at.y - AMotionEvent_getY(event, i)) / at.r;
+        const float length = std::hypot(dx, dy);
+        if (length < 0.12f) continue;  // dead zone
+        if (length > 1.0f) dx /= length, dy /= length;
+        const int s = c.kind == kLeftStick ? 0 : 2;
+        g_touch_sticks[s] = to_stick(dx), g_touch_sticks[s + 1] = to_stick(dy);
+        const int first = c.kind == kLeftStick ? 16 : 20;  // StickL/R Left, Up, Right, Down
+        if (dx < -0.5f) buttons |= 1ull << first;
+        if (dy > 0.5f) buttons |= 1ull << (first + 1);
+        if (dx > 0.5f) buttons |= 1ull << (first + 2);
+        if (dy < -0.5f) buttons |= 1ull << (first + 3);
+    }
+    if (const uint64_t pressed = buttons & ~g_touch_buttons) {  // keep very short taps for a few frames
+        timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        g_input.latched |= pressed;
+        g_input.latched_until_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec + 60'000'000;
+    }
+    g_touch_buttons = buttons;
+    apply_sticks();
+    publish();
+    return 1;
+}
+
 int32_t on_input(android_app* app, AInputEvent* event) {
     take_over(event);
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_KEY) {
@@ -605,6 +718,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
                    AKeyEvent_getAction(event), AInputEvent_getDeviceId(event), AInputEvent_getSource(event),
                    static_cast<unsigned long long>(bit), static_cast<void*>(&g_input));
         if (!bit) return 0;
+        if (keycode != AKEYCODE_BACK && AInputEvent_getDeviceId(event) > 0) physical_pad_used();
         if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
             g_key_buttons |= bit;
             timespec ts;
@@ -617,40 +731,21 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         publish();
         return 1;  // si no, Android convierte B en "atrás" y cierra la app
     }
-    // La pantalla táctil: el toque de un dedo, para el panel del HUD (deslizar de derecha a izquierda: nvn/hud.cpp).
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
-        (AInputEvent_getSource(event) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN) {
-        const int32_t action = AMotionEvent_getAction(event) & AMOTION_EVENT_ACTION_MASK;
-        const uint64_t point = static_cast<uint64_t>(static_cast<uint32_t>(std::lround(AMotionEvent_getY(event, 0)))) << 32 |
-                               static_cast<uint32_t>(std::lround(AMotionEvent_getX(event, 0)));
-        if (action == AMOTION_EVENT_ACTION_DOWN) {
-            g_input.touch_start = point;
-            g_input.touch_last = point;
-            g_input.touch_state = 1;
-            g_input.touch_serial++;  // lo último: quien lo lea ya tiene el toque entero
-            // ¿Se posó en el borde derecho? (el gesto de "atrás" del sistema: ver la tecla BACK más arriba)
-            const int32_t width = app->window ? ANativeWindow_getWidth(app->window) : 1920;
-            g_edge_touch_ns = AMotionEvent_getX(event, 0) >= static_cast<float>(width - kEdgePixels) ? AMotionEvent_getEventTime(event) : 0;
-        } else if (action == AMOTION_EVENT_ACTION_MOVE || action == AMOTION_EVENT_ACTION_UP) {
-            g_input.touch_last = point;
-            if (action == AMOTION_EVENT_ACTION_UP) {
-                g_input.touch_state = 0;
-                g_edge_touch_ns = 0;  // se levantó como un toque normal: no era el gesto del sistema (ese acaba en CANCEL)
-            }
-        } else if (action == AMOTION_EVENT_ACTION_CANCEL) {
-            g_input.touch_state = 2;
-        }
-        return 1;
-    }
+        (AInputEvent_getSource(event) & AINPUT_SOURCE_TOUCHSCREEN) == AINPUT_SOURCE_TOUCHSCREEN)
+        return on_touch(app, event);
     if (AInputEvent_getType(event) == AINPUT_EVENT_TYPE_MOTION &&
         (AInputEvent_getSource(event) & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK) {
         auto axis = [&](int32_t a) { return AMotionEvent_getAxisValue(event, a, 0); };
         float lx = axis(AMOTION_EVENT_AXIS_X), ly = axis(AMOTION_EVENT_AXIS_Y);
         float rx = axis(AMOTION_EVENT_AXIS_Z), ry = axis(AMOTION_EVENT_AXIS_RZ);
-        g_input.sticks[0] = to_stick(lx);
-        g_input.sticks[1] = to_stick(-ly);  // en Android abajo es positivo
-        g_input.sticks[2] = to_stick(rx);
-        g_input.sticks[3] = to_stick(-ry);
+        g_pad_sticks[0] = to_stick(lx);
+        g_pad_sticks[1] = to_stick(-ly);  // en Android abajo es positivo
+        g_pad_sticks[2] = to_stick(rx);
+        g_pad_sticks[3] = to_stick(-ry);
+        if (std::fmax(std::fmax(std::fabs(lx), std::fabs(ly)), std::fmax(std::fabs(rx), std::fabs(ry))) > 0.5f)
+            physical_pad_used();
+        apply_sticks();
         float hx = axis(AMOTION_EVENT_AXIS_HAT_X), hy = axis(AMOTION_EVENT_AXIS_HAT_Y);
         float lt = std::fmax(axis(AMOTION_EVENT_AXIS_LTRIGGER), axis(AMOTION_EVENT_AXIS_BRAKE));
         float rt = std::fmax(axis(AMOTION_EVENT_AXIS_RTRIGGER), axis(AMOTION_EVENT_AXIS_GAS));
@@ -670,6 +765,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (ry < -0.5f) b |= kStickRUp;
         if (ry > 0.5f) b |= kStickRDown;
         g_axis_buttons = b;
+        if (b) physical_pad_used();
         publish();
         return 1;
     }

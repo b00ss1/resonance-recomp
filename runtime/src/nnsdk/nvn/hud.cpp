@@ -32,6 +32,7 @@
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/runtime.h"
+#include "nnsdk/touch_layout.h"
 
 namespace nvn::hud {
 namespace {
@@ -50,7 +51,7 @@ constexpr uint32_t kRing = 12;             // buffers: más que presentaciones e
 // altura, con una fila por ajuste.
 constexpr int64_t kPanelSlideNs = 180'000'000;    // lo que tarda en salir o esconderse
 constexpr int64_t kPanelIdleNs = 8'000'000'000;   // sin tocarlo, se esconde solo
-constexpr int kPanelHeader = 150, kPanelRow = 132;  // alto de la cabecera y de cada fila, en píxeles
+constexpr int kPanelHeader = 150, kPanelRow = 120;  // alto de la cabecera y de cada fila, en píxeles
 
 // Fuente de 5x7: cada fila, 5 bits (el alto a la izquierda).
 struct Glyph {
@@ -58,6 +59,7 @@ struct Glyph {
     uint8_t rows[7];
 };
 constexpr Glyph kFont[] = {
+    {'+', {0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00}},
     {'0', {0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E}}, {'1', {0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E}},
     {'2', {0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F}}, {'3', {0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E}},
     {'4', {0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02}}, {'5', {0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E}},
@@ -428,6 +430,11 @@ public:
         if (const bool file = NVN_FLAG("sin_fps"); !flag_seen_ || file != flag_) flag_seen_ = true, flag_ = hidden_ = file;
         const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (!clicks_loaded_ && nnsdk::host().input) {  // the saved choice
+            clicks_loaded_ = true;
+            clicks_ = access(data_file("botones_l3r3").c_str(), F_OK) == 0;
+            nnsdk::host().input->touch_clicks = clicks_;
+        }
         gestures(extent, now);
         if (failed_) return;
         if (const uint32_t s = published_serial_.load(std::memory_order_acquire); s != published_seen_)
@@ -446,6 +453,7 @@ public:
             region.imageExtent = {kW, kH, 1};
             vkCmdCopyBufferToImage(cmd, b.buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
         }
+        record_pad(cmd, image, extent, now);
         record_notice(cmd, image, extent, bgra, now);
         record_panel(cmd, image, extent, bgra, now);
     }
@@ -470,6 +478,7 @@ private:
         if (open == panel_open_) return;
         panel_from_ = panel_shown(now);  // desde donde esté: abrirlo a medio esconderse no da un salto
         panel_open_ = open;
+        if (NnsdkInput* in = nnsdk::host().input) in->hud_panel_open = open;
         panel_at_ = now;
         touched_at_ = now;
         if (open) {  // por si los ficheros cambiaron desde fuera
@@ -484,12 +493,13 @@ private:
     // Las filas del panel, en orden: el contador de FPS siempre; el modo TV si el port lo tiene; cambiar de carpeta si
     // la app tiene pantalla de inicio; y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
     // versión nueva, descargarla.
-    enum RowId { kRowFps, kRowTv, kRowFolder, kRowReport, kRowUpdates, kRowDownload };
+    enum RowId { kRowFps, kRowTv, kRowFolder, kRowClicks, kRowReport, kRowUpdates, kRowDownload };
     int rows(RowId* out) const {
         int n = 0;
         out[n++] = kRowFps;
         if (has_tv()) out[n++] = kRowTv;
         if (has_setup()) out[n++] = kRowFolder;
+        out[n++] = kRowClicks;
         if (published_app()) {
             out[n++] = kRowReport;
             out[n++] = kRowUpdates;
@@ -562,6 +572,7 @@ private:
                             if (ids[row] == kRowFps) set_hidden(!hidden_);
                             else if (ids[row] == kRowTv) set_tv(!tv_);
                             else if (ids[row] == kRowFolder) set_choose_folder(!choose_folder_);
+                            else if (ids[row] == kRowClicks) set_clicks(!clicks_);
                             else if (ids[row] == kRowReport) start_report();
                             else if (ids[row] == kRowUpdates) set_update_notices(!update_notices_);
                             else if (ids[row] == kRowDownload) open_release_page();
@@ -609,6 +620,92 @@ private:
             close(fd);
         }
         NVN_LOG("hud: modo TV al abrir la app: %s\n", on ? "sí" : "no");
+    }
+    // --- On-screen gamepad. A buffer copy cannot blend, so only the pixels of the outline and the label are
+    // copied (one region per horizontal run); the game shows through the rest. A held button is drawn filled.
+    void record_pad(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, int64_t now) {
+        NnsdkInput* in = nnsdk::host().input;
+        if (!in || !in->touch_overlay || panel_shown(now) > 0 || extent.width * 2 < extent.height * 3) return;
+        if (pad_buffers_.empty() && !create_pad(extent)) return;
+        const uint64_t held = in->buttons.load();
+        for (int k = 0; k < touchpad::kCount; k++) {
+            const auto& regions = pad_regions_[(held & touchpad::kControls[k].bit) ? 1 : 0][k];
+            if (!regions.empty() && touchpad::enabled(touchpad::kControls[k], clicks_))
+                vkCmdCopyBufferToImage(cmd, pad_buffers_[0].buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                       static_cast<uint32_t>(regions.size()), regions.data());
+        }
+    }
+    bool create_pad(VkExtent2D extent) {
+        const int width = static_cast<int>(extent.width), height = static_cast<int>(extent.height);
+        uint32_t side = 0, total = 0;
+        for (const auto& c : touchpad::kControls) {
+            const uint32_t d = 2 * touchpad::place(c, width, height).r + 1;
+            side = std::max(side, d);
+            total += 2 * d * d;
+        }
+        if (!create(pad_buffers_, side, total / side + 1, 1)) return false;
+        auto* all = static_cast<uint32_t*>(pad_buffers_[0].data);
+        uint32_t base = 0;
+        for (int state = 0; state < 2; state++)
+            for (int k = 0; k < touchpad::kCount; k++) {
+                const auto& c = touchpad::kControls[k];
+                const auto at = touchpad::place(c, width, height);
+                const int r = at.r, d = 2 * r + 1, line = std::max(2, height / 270);
+                const int scale = std::max(2, r / 14);
+                const int chars = static_cast<int>(strlen(c.label));
+                for (int y = 0; y < d; y++) {
+                    int run = -1;
+                    for (int x = 0; x <= d; x++) {
+                        uint32_t color = 0;  // grey levels only: the same in RGBA and BGRA
+                        const int dx = x - r, dy = y - r, q = dx * dx + dy * dy;
+                        if (x < d && q <= r * r) {
+                            bool ink = false;
+                            const char first = c.label[0];
+                            if (strchr("<>^v", first)) {  // arrow
+                                const int along = first == '^' ? dy : first == 'v' ? -dy : first == '<' ? dx : -dx;
+                                const int across = first == '^' || first == 'v' ? dx : dy;
+                                ink = along >= -r / 2 && along <= r / 3 && std::abs(across) <= (along + r / 2) / 2;
+                            } else {
+                                const int tx = dx + (chars * 6 - 1) * scale / 2, ty = dy + 7 * scale / 2;
+                                if (tx >= 0 && ty >= 0 && tx < chars * 6 * scale && ty < 7 * scale)
+                                    for (const Glyph& g : kFont)
+                                        if (g.c == c.label[tx / (6 * scale)] && tx / scale % 6 < 5)
+                                            ink = g.rows[ty / scale] & (0x10 >> (tx / scale % 6));
+                            }
+                            const bool ring = q >= (r - line) * (r - line);
+                            if (state == 1) color = ink ? 0xff101010u : 0xffd0d0d0u;
+                            else if (ink || ring) color = 0xffd0d0d0u;
+                        }
+                        if (x < d) all[base + y * d + x] = color;
+                        if (color && run < 0) run = x;
+                        if (!color && run >= 0) {
+                            const int left = at.x - r + run, top = at.y - r + y;
+                            if (left >= 0 && top >= 0 && at.x - r + x <= width && top < height) {
+                                VkBufferImageCopy region{};
+                                region.bufferOffset = VkDeviceSize{base + y * d + run} * 4;
+                                region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                                region.imageOffset = {left, top, 0};
+                                region.imageExtent = {static_cast<uint32_t>(x - run), 1, 1};
+                                pad_regions_[state][k].push_back(region);
+                            }
+                            run = -1;
+                        }
+                    }
+                }
+                base += d * d;
+            }
+        return true;
+    }
+    void set_clicks(bool on) {
+        clicks_ = on;
+        panel_dirty_ = true;
+        if (NnsdkInput* in = nnsdk::host().input) in->touch_clicks = on;
+        const std::string file = data_file("botones_l3r3");
+        if (!on) {
+            unlink(file.c_str());
+        } else if (const int fd = open(file.c_str(), O_WRONLY | O_CREAT, 0644); fd >= 0) {
+            close(fd);
+        }
     }
     void record_panel(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool bgra, int64_t now) {
         const uint32_t w = extent.width / 3, h = extent.height;
@@ -969,7 +1066,8 @@ private:
         };
         const Row all[] = {{"CONTADOR DE FPS", "FPS COUNTER", nullptr, nullptr, !hidden_},
                            {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
-                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_}};
+                           {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_},
+                           {"BOTONES L3/R3", "L3/R3 BUTTONS", nullptr, nullptr, clicks_}};
         RowId ids[8];
         const int count = rows(ids);
         int y = kPanelHeader;
@@ -1071,6 +1169,9 @@ private:
     }
 
     std::vector<Buffer> buffers_, panel_buffers_;
+    std::vector<Buffer> pad_buffers_;
+    bool clicks_ = false, clicks_loaded_ = false;
+    std::vector<VkBufferImageCopy> pad_regions_[2][touchpad::kCount];
     // Las filas de las APKs publicadas: sus estados cambian en sus hilos (atómicos) y el panel se redibuja con el contador.
     std::atomic<int> report_state_{kIdle}, update_state_{kUnchecked};
     std::atomic<uint32_t> published_serial_{0};
