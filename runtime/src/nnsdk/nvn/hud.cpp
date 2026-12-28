@@ -32,6 +32,7 @@
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/runtime.h"
+#include "nnsdk/cheats.h"
 #include "nnsdk/touch_layout.h"
 
 namespace nvn::hud {
@@ -51,7 +52,7 @@ constexpr uint32_t kRing = 12;             // buffers: más que presentaciones e
 // altura, con una fila por ajuste.
 constexpr int64_t kPanelSlideNs = 180'000'000;    // lo que tarda en salir o esconderse
 constexpr int64_t kPanelIdleNs = 8'000'000'000;   // sin tocarlo, se esconde solo
-constexpr int kPanelHeader = 150, kPanelRow = 120;  // alto de la cabecera y de cada fila, en píxeles
+constexpr int kPanelHeader = 150, kPanelRow = 112;  // alto de la cabecera y de cada fila, en píxeles
 
 // Fuente de 5x7: cada fila, 5 bits (el alto a la izquierda).
 struct Glyph {
@@ -435,6 +436,14 @@ public:
             clicks_ = access(data_file("botones_l3r3").c_str(), F_OK) == 0;
             nnsdk::host().input->touch_clicks = clicks_;
         }
+        if (const NnsdkInput* in = nnsdk::host().input) {  // once per frame
+            if (!cheats_loaded_) {
+                cheats_loaded_ = true;
+                engine_.list = cheats::load(data_file(("cheats/" + build_id() + ".txt").c_str()));
+                NVN_LOG("hud: %zu cheats para %s\n", engine_.list.size(), build_id().c_str());
+            }
+            engine_.tick(const_cast<uint8_t*>(nnsdk::host().main_base), nnsdk::host().main_size, in->buttons.load());
+        }
         gestures(extent, now);
         if (failed_) return;
         if (const uint32_t s = published_serial_.load(std::memory_order_acquire); s != published_seen_)
@@ -478,6 +487,8 @@ private:
         if (open == panel_open_) return;
         panel_from_ = panel_shown(now);  // desde donde esté: abrirlo a medio esconderse no da un salto
         panel_open_ = open;
+        if (!open) page_ = -1;
+        panel_dirty_ = true;
         if (NnsdkInput* in = nnsdk::host().input) in->hud_panel_open = open;
         panel_at_ = now;
         touched_at_ = now;
@@ -493,13 +504,22 @@ private:
     // Las filas del panel, en orden: el contador de FPS siempre; el modo TV si el port lo tiene; cambiar de carpeta si
     // la app tiene pantalla de inicio; y en las APKs publicadas, guardar reporte, los avisos de versión y, si hay una
     // versión nueva, descargarla.
-    enum RowId { kRowFps, kRowTv, kRowFolder, kRowClicks, kRowReport, kRowUpdates, kRowDownload };
+    enum RowId { kRowFps, kRowTv, kRowFolder, kRowClicks, kRowReport, kRowUpdates, kRowDownload, kRowCheats,
+                 kRowBack, kRowNext, kRowCheat };  // kRowCheat + n: the n-th cheat of the page
     int rows(RowId* out) const {
         int n = 0;
+        if (page_ >= 0) {
+            out[n++] = kRowBack;
+            const auto shown = page_cheats();
+            for (size_t k = 0; k < shown.size(); k++) out[n++] = static_cast<RowId>(kRowCheat + k);
+            out[n++] = kRowNext;
+            return n;
+        }
         out[n++] = kRowFps;
         if (has_tv()) out[n++] = kRowTv;
         if (has_setup()) out[n++] = kRowFolder;
         out[n++] = kRowClicks;
+        out[n++] = kRowCheats;
         if (published_app()) {
             out[n++] = kRowReport;
             out[n++] = kRowUpdates;
@@ -567,12 +587,17 @@ private:
                     } else {
                         touched_at_ = now;
                         const int row = t.y >= kPanelHeader ? (t.y - kPanelHeader) / kPanelRow : -1;
-                        RowId ids[8];
+                        RowId ids[12];
                         if (row >= 0 && row < rows(ids)) {
                             if (ids[row] == kRowFps) set_hidden(!hidden_);
                             else if (ids[row] == kRowTv) set_tv(!tv_);
                             else if (ids[row] == kRowFolder) set_choose_folder(!choose_folder_);
                             else if (ids[row] == kRowClicks) set_clicks(!clicks_);
+                            else if (ids[row] == kRowCheats) {
+                                if (!engine_.list.empty()) page_ = 0, panel_dirty_ = true;
+                            } else if (ids[row] == kRowBack) page_ = -1, panel_dirty_ = true;
+                            else if (ids[row] == kRowNext) page_ = (page_ + 1) % pages(), panel_dirty_ = true;
+                            else if (ids[row] >= kRowCheat) engine_.toggle(page_cheats()[ids[row] - kRowCheat]), panel_dirty_ = true;
                             else if (ids[row] == kRowReport) start_report();
                             else if (ids[row] == kRowUpdates) set_update_notices(!update_notices_);
                             else if (ids[row] == kRowDownload) open_release_page();
@@ -706,6 +731,44 @@ private:
         } else if (const int fd = open(file.c_str(), O_WRONLY | O_CREAT, 0644); fd >= 0) {
             close(fd);
         }
+    }
+    static std::string build_id() {
+        char text[17] = "";
+        if (const uint8_t* id = nnsdk::host().main_build_id)
+            for (int k = 0; k < 8; k++) snprintf(text + 2 * k, 3, "%02X", id[k]);
+        return text;
+    }
+    static constexpr int kPerPage = 5;
+    std::vector<size_t> selectable() const {
+        std::vector<size_t> out;
+        for (size_t i = 0; i < engine_.list.size(); i++)
+            if (!engine_.list[i].master) out.push_back(i);
+        return out;
+    }
+    int pages() const { return std::max<int>(1, (selectable().size() + kPerPage - 1) / kPerPage); }
+    std::vector<size_t> page_cheats() const {
+        const auto all = selectable();
+        std::vector<size_t> out;
+        for (size_t k = page_ * kPerPage; k < all.size() && k < size_t(page_ + 1) * kPerPage; k++) out.push_back(all[k]);
+        return out;
+    }
+    template <class Text, class Rect>
+    void draw_cheats(const Text& text, const Rect& rect) const {
+        const int w = static_cast<int>(panel_w_), chars = std::max(1, (w - 60) / 18);
+        int y = kPanelHeader;
+        const auto row = [&](const std::string& first, const std::string& second, bool on) {
+            if (on) rect(12, y + 10, 10, kPanelRow - 20, kGood);
+            text(36, y + (second.empty() ? 48 : 28), 3, first.c_str(), on ? kGood : kText);
+            if (!second.empty()) text(36, y + 68, 3, second.c_str(), on ? kGood : kText);
+            rect(4, y + kPanelRow - 2, w - 4, 2, kEdge);
+            y += kPanelRow;
+        };
+        row("BACK " + std::to_string(page_ + 1) + "/" + std::to_string(pages()), "", false);
+        for (size_t i : page_cheats()) {  // long names wrap onto a second line
+            const std::string& name = engine_.list[i].name;
+            row(name.substr(0, chars), name.size() > size_t(chars) ? name.substr(chars, chars) : "", engine_.list[i].on);
+        }
+        row("NEXT PAGE", "", false);
     }
     void record_panel(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, bool bgra, int64_t now) {
         const uint32_t w = extent.width / 3, h = extent.height;
@@ -1068,7 +1131,9 @@ private:
                            {"MODO TV", "TV MODE", "AL ABRIR LA APP", "AT NEXT START", tv_},
                            {"CAMBIAR CARPETA", "CHANGE FOLDER", "AL ABRIR LA APP", "AT NEXT START", choose_folder_},
                            {"BOTONES L3/R3", "L3/R3 BUTTONS", nullptr, nullptr, clicks_}};
-        RowId ids[8];
+        const std::string cheat_hint = engine_.list.empty() ? "NO FILE: " + build_id() : std::string();
+        if (page_ >= 0) return draw_cheats(text, rect);
+        RowId ids[12];
         const int count = rows(ids);
         int y = kPanelHeader;
         for (int k = 0; k < count; k++) {
@@ -1084,6 +1149,13 @@ private:
                 } else {  // botón: un triángulo a la derecha
                     for (int r = 0; r < 25; r++) rect(w - margin - 12, y + kPanelRow / 2 - 12 + r, 12 - std::abs(r - 12), 1, kDim);
                 }
+                rect(margin, y + kPanelRow - 2, w - 2 * margin, 2, kLine);
+                y += kPanelRow;
+                continue;
+            }
+            if (ids[k] == kRowCheats) {
+                text(margin, y + 30, 4, "CHEATS", kText);
+                if (!cheat_hint.empty()) text(margin, y + 30 + 7 * 4 + 14, 3, cheat_hint.c_str(), kDim);
                 rect(margin, y + kPanelRow - 2, w - 2 * margin, 2, kLine);
                 y += kPanelRow;
                 continue;
@@ -1171,6 +1243,9 @@ private:
     std::vector<Buffer> buffers_, panel_buffers_;
     std::vector<Buffer> pad_buffers_;
     bool clicks_ = false, clicks_loaded_ = false;
+    cheats::Engine engine_;
+    bool cheats_loaded_ = false;
+    int page_ = -1;  // cheat page shown in the panel, -1 = the settings
     std::vector<VkBufferImageCopy> pad_regions_[2][touchpad::kCount];
     // Las filas de las APKs publicadas: sus estados cambian en sus hilos (atómicos) y el panel se redibuja con el contador.
     std::atomic<int> report_state_{kIdle}, update_state_{kUnchecked};

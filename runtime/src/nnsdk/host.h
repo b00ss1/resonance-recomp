@@ -67,6 +67,7 @@ struct NnsdkHost {
     // Dónde quedó main (base y tamaño): para leer y tocar datos del juego por su offset (ver window.cpp, MaxFps).
     const uint8_t* main_base;
     size_t main_size;
+    const uint8_t* main_build_id;  // picks the cheat file
     // nn::ro: carga un NRO desde su imagen (relocado contra main y libnnsdk, con sus constructores corridos) y
     // busca sus exports. nullptr / 0 si falla.
     void* (*load_nro)(const void* image, size_t size);

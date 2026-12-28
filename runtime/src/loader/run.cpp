@@ -260,6 +260,7 @@ int nier_run(const RunConfig& cfg) {
     host.window_state = cfg.window_state;
     host.main_base = g_main.base;
     host.main_size = g_main.size;
+    host.main_build_id = g_main.build_id;
     host.load_nro = load_nro_module;
     host.nro_symbol = nro_symbol;
     // Unreal Engine no exporta sus operator new/delete (son internos de main): van a su mismo allocator que el
