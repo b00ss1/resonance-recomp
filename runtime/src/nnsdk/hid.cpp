@@ -247,6 +247,8 @@ void fill_state(void* state, NpadIdType id, uint32_t style) {
         else
             in->latched.fetch_and(~latched);
     }
+    const bool menu = in->hud_menu_pad.load();
+    if (menu) buttons = 0;
     out->buttons = buttons;
     // DEPURACIÓN (<datos>/traza_sticks, en vivo): los dos sticks pulsados a la vez (L3+R3) piden la traza completa del frame
     // siguiente, para efectos que duran poco (se disparan jugando). Como mucho una cada 20 s; el juego se para mientras se
@@ -269,7 +271,8 @@ void fill_state(void* state, NpadIdType id, uint32_t style) {
         if (nvn::first_times(logged, 60)) printf("[hid] botones 0x%llx\n", static_cast<unsigned long long>(buttons));
         last = buttons;
     }
-    out->lx = in->sticks[0], out->ly = in->sticks[1], out->rx = in->sticks[2], out->ry = in->sticks[3];
+    if (!menu) out->lx = in->sticks[0], out->ly = in->sticks[1], out->rx = in->sticks[2], out->ry = in->sticks[3];
+    else out->lx = out->ly = out->rx = out->ry = 0;
     out->attributes = nnsdk::tv_mode() ? kProAttributes : kHandheldAttributes;
 }
 

@@ -444,6 +444,7 @@ public:
             }
             engine_.tick(const_cast<uint8_t*>(nnsdk::host().main_base), nnsdk::host().main_size, in->buttons.load());
         }
+        menu_pad(now);
         gestures(extent, now);
         if (failed_) return;
         if (const uint32_t s = published_serial_.load(std::memory_order_acquire); s != published_seen_)
@@ -482,6 +483,56 @@ private:
         const float t = std::clamp(static_cast<float>(now - panel_at_) / kPanelSlideNs, 0.0f, 1.0f);
         const float eased = 1.0f - (1.0f - t) * (1.0f - t);
         return panel_open_ ? panel_from_ + (1.0f - panel_from_) * eased : panel_from_ * (1.0f - eased);
+    }
+    // Holding L+R opens the cheat list (or closes it). While it shows: up/down choose, A toggles, left/right change
+    // page, B closes.
+    void menu_pad(int64_t now) {
+        NnsdkInput* in = nnsdk::host().input;
+        if (!in) return;
+        const uint64_t held = in->buttons.load(), pressed = held & ~pad_last_;
+        pad_last_ = held;
+        constexpr uint64_t kA = 1, kB = 2, kLR = 1u << 6 | 1u << 7;
+        constexpr uint64_t kLeft = 1u << 12 | 1u << 16, kUp = 1u << 13 | 1u << 17;  // d-pad or left stick
+        constexpr uint64_t kRight = 1u << 14 | 1u << 18, kDown = 1u << 15 | 1u << 19;
+        if ((held & kLR) != kLR) {
+            combo_since_ = 0, combo_done_ = false;
+        } else if (!combo_since_) {
+            combo_since_ = now;
+        } else if (!combo_done_ && now - combo_since_ > 800'000'000) {
+            combo_done_ = true;
+            if (panel_open_ && page_ >= 0) {
+                set_panel(false, now);
+            } else {
+                set_panel(true, now);
+                page_ = engine_.list.empty() ? -1 : 0;  // without a file the settings say why
+                cursor_ = 1, panel_dirty_ = true;
+            }
+        }
+        const bool menu = panel_open_ && page_ >= 0;
+        if (menu) {
+            if (held) touched_at_ = now;  // do not hide while the pad is in use
+            const int shown = static_cast<int>(page_cheats().size());
+            const int count = shown + 2;  // back, the cheats, next page
+            if (pressed & (kUp | kDown)) {
+                cursor_ = (cursor_ + ((pressed & kUp) ? count - 1 : 1)) % count;
+                panel_dirty_ = true;
+            }
+            if (pressed & (kLeft | kRight)) {
+                page_ = (page_ + ((pressed & kLeft) ? pages() - 1 : 1)) % pages();
+                cursor_ = 1, panel_dirty_ = true;
+            }
+            if (pressed & kB) {
+                set_panel(false, now);
+            } else if (pressed & kA) {
+                if (cursor_ == 0) set_panel(false, now);
+                else if (cursor_ > shown) page_ = (page_ + 1) % pages(), cursor_ = 1;
+                else engine_.toggle(page_cheats()[cursor_ - 1]);
+                panel_dirty_ = true;
+            }
+        }
+        // Stays blocked after closing until everything is released, so the game does not see the B that closed it.
+        if (panel_open_ && page_ >= 0) in->hud_menu_pad = 1;
+        else if (!held) in->hud_menu_pad = 0;
     }
     void set_panel(bool open, int64_t now) {
         if (open == panel_open_) return;
@@ -758,6 +809,10 @@ private:
         int y = kPanelHeader;
         const auto row = [&](const std::string& first, const std::string& second, bool on) {
             if (on) rect(12, y + 10, 10, kPanelRow - 20, kGood);
+            if ((y - kPanelHeader) / kPanelRow == cursor_) {  // the pad's selection: a frame around the row
+                rect(8, y + 2, w - 16, 4, kText), rect(8, y + kPanelRow - 8, w - 16, 4, kText);
+                rect(8, y + 2, 4, kPanelRow - 6, kText), rect(w - 12, y + 2, 4, kPanelRow - 6, kText);
+            }
             text(36, y + (second.empty() ? 48 : 28), 3, first.c_str(), on ? kGood : kText);
             if (!second.empty()) text(36, y + 68, 3, second.c_str(), on ? kGood : kText);
             rect(4, y + kPanelRow - 2, w - 4, 2, kEdge);
@@ -1245,6 +1300,10 @@ private:
     bool clicks_ = false, clicks_loaded_ = false;
     cheats::Engine engine_;
     bool cheats_loaded_ = false;
+    uint64_t pad_last_ = 0;
+    int64_t combo_since_ = 0;
+    bool combo_done_ = false;
+    int cursor_ = 1;
     int page_ = -1;  // cheat page shown in the panel, -1 = the settings
     std::vector<VkBufferImageCopy> pad_regions_[2][touchpad::kCount];
     // Las filas de las APKs publicadas: sus estados cambian en sus hilos (atómicos) y el panel se redibuja con el contador.
