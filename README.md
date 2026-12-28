@@ -148,19 +148,26 @@ Everything here is free and stays free: every build is public and the same for e
 anything. If this port saved you a weekend and you want to say thanks, you can buy me a coffee at
 [ko-fi.com/iamwilmar](https://ko-fi.com/iamwilmar). It helps me keep working on these ports. Thank you!
 
-## Adding controller support for Android (NON- Retroid Pocket 5 & Flip 2). I have tested only on my Samsung s26 Ultra 
+
+```
+
+```
 
 ## Adding Cheat Code: Not all cheat works. 100% drop and 1 hit kill works. I haven't test the rest.
 
-   FFResonance/
+```
+FFResonance/
 ├── (your ExeFS and RomFS folders)
 └── cheats/
-    └── 84E182F72EE1DA4F.txt
+     └── 84E182F72EE1DA4F.txt    
 
     Cheat source: https://www.cheatslips.com/game/final-fantasy-resonance
 
-    
+```    
 
+## Adding controller support for Android (NON- Retroid Pocket 5 & Flip 2). I have tested only on my Samsung s26 Ultra 
+```    
+```
 ## License
 
 GPL-3.0-or-later (see [LICENSE](LICENSE)), because it builds on Eden's shader recompiler (GPL-3.0-or-later). Third-party
